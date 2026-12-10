@@ -1,0 +1,17 @@
+# Gradle / Android
+.gradle/
+app/build/
+build/
+local.properties
+*.apk
+*.aab
+*.iml
+.idea/
+
+# Rust
+rust-core/target/
+**/*.rs.bk
+
+# OS
+.DS_Store
+Thumbs.db
