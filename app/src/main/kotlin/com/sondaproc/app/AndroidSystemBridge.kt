@@ -89,14 +89,41 @@ class AndroidSystemBridge(private val context: Context) {
                 context.packageName
             )
         }
-        return mode == AppOpsManager.MODE_ALLOWED
+        if (mode == AppOpsManager.MODE_ALLOWED) return true
+        if (mode == AppOpsManager.MODE_DEFAULT) {
+            val perm = context.checkCallingOrSelfPermission(
+                android.Manifest.permission.PACKAGE_USAGE_STATS
+            )
+            if (perm == PackageManager.PERMISSION_GRANTED) return true
+        }
+        // Fallback probe: on some OEM ROMs AppOps returns MODE_DEFAULT even when granted
+        return runCatching {
+            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+            val now = System.currentTimeMillis()
+            val stats = usm.queryUsageStats(
+                UsageStatsManager.INTERVAL_DAILY,
+                now - 24 * 60 * 60 * 1000L,
+                now
+            )
+            !stats.isNullOrEmpty()
+        }.getOrDefault(false)
     }
 
     fun openUsageStatsSettings() {
-        val intent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+        val directIntent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+            data = Uri.fromParts("package", context.packageName, null)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(intent)
+        val opened = runCatching {
+            context.startActivity(directIntent)
+            true
+        }.getOrDefault(false)
+        if (!opened) {
+            val fallbackIntent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(fallbackIntent)
+        }
     }
 
     fun openAppDetailsSettings(packageName: String) {
