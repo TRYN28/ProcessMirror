@@ -7,13 +7,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Process
+import android.os.SystemClock
 import android.provider.Settings
+import android.view.KeyEvent
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 data class SubprocessUi(
     val tid: Int,
@@ -72,6 +77,7 @@ class AndroidSystemBridge(private val context: Context) {
         context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
     private val audioManager =
         context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val closedPackageTimestamps = ConcurrentHashMap<String, Long>()
 
     fun hasUsageStatsPermission(): Boolean {
         val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
@@ -220,6 +226,8 @@ class AndroidSystemBridge(private val context: Context) {
                 .sortedByDescending { it.lastTimeUsed }
                 .forEach { st ->
                     val pkg = st.packageName ?: return@forEach
+                    val closedAt = closedPackageTimestamps[pkg] ?: 0L
+                    if (st.lastTimeUsed <= closedAt) return@forEach
                     if (pkg == context.packageName || !seenPackages.add(pkg)) return@forEach
                     hintsArray.put(
                         buildHint(
@@ -325,11 +333,17 @@ class AndroidSystemBridge(private val context: Context) {
     }
 
     fun killSingleProcess(proc: ProcessUi): KillFeedback {
+        if (proc.category == "audio_media" || proc.isAudioActive) {
+            stopBackgroundAudio()
+        }
         val raw = RustCore.killProcess(proc.pid, proc.packageName, Process.myPid())
         return handleRustKillResponse(raw, listOf(proc.packageName))
     }
 
     fun killSingleSubprocess(sub: SubprocessUi): KillFeedback {
+        if (sub.isAudioRelated || sub.category == "audio_media") {
+            stopBackgroundAudio()
+        }
         val raw = RustCore.killSubprocess(
             sub.parentPid,
             sub.tid,
@@ -344,10 +358,34 @@ class AndroidSystemBridge(private val context: Context) {
         categoryKey: String,
         targetKind: String
     ): KillFeedback {
+        if (categoryKey == "audio_media") {
+            stopBackgroundAudio()
+        }
         val arr = JSONArray()
         processes.forEach { arr.put(it.rawJson) }
         val raw = RustCore.killCategory(arr.toString(), categoryKey, targetKind, Process.myPid())
         return handleRustKillResponse(raw, emptyList())
+    }
+
+    private fun stopBackgroundAudio() {
+        runCatching {
+            val focusReq = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .build()
+            audioManager.requestAudioFocus(focusReq)
+        }
+        runCatching {
+            val now = SystemClock.uptimeMillis()
+            audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_STOP, 0))
+            audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_STOP, 0))
+            audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+            audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+        }
     }
 
     private fun handleRustKillResponse(
@@ -359,34 +397,51 @@ class AndroidSystemBridge(private val context: Context) {
         val delegateArr = obj.optJSONArray("needs_android_kill_packages") ?: JSONArray()
         var androidKilled = 0
         var lastPkg: String? = candidateFallback.firstOrNull()
+        val now = System.currentTimeMillis()
+        val attemptedPkgs = mutableListOf<String>()
 
         for (i in 0 until delegateArr.length()) {
             val pkg = delegateArr.optString(i)
             if (pkg.isBlank()) continue
             lastPkg = pkg
+            attemptedPkgs.add(pkg)
+            closedPackageTimestamps[pkg] = now
             runCatching {
                 activityManager.killBackgroundProcesses(pkg)
                 androidKilled++
             }
-            // Attempt root force-stop only if device is rooted
+            // Attempt root force-stop if device is rooted
             runCatching {
                 val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "am force-stop $pkg"))
                 p.waitFor()
             }
         }
 
+        if (attemptedPkgs.isNotEmpty()) {
+            runCatching { Thread.sleep(120) }
+        }
+
+        val runningAfter = runCatching {
+            activityManager.runningAppProcesses.orEmpty()
+                .flatMap { it.pkgList?.toList().orEmpty() }
+                .toSet()
+        }.getOrDefault(emptySet())
+
+        val protectedPkg = attemptedPkgs.firstOrNull { runningAfter.contains(it) }
         val totalClosed = rustKilled + androidKilled
         val baseMsg = obj.optString("message")
-        val finalMsg = if (androidKilled > 0) {
-            "Cierre aplicado a $totalClosed elemento(s) (Rust + Android)."
-        } else {
-            baseMsg
+        val finalMsg = when {
+            protectedPkg != null ->
+                "Audio/proceso detenido donde fue posible; $protectedPkg sigue protegido por Android como servicio activo. Usa 'Forzar cierre en Ajustes'."
+            totalClosed > 0 ->
+                "Cierre aplicado a $totalClosed elemento(s) (Rust + Android)."
+            else -> baseMsg
         }
 
         return KillFeedback(
             success = totalClosed > 0,
             message = finalMsg,
-            fallbackPackage = if (rustKilled == 0) lastPkg else null
+            fallbackPackage = protectedPkg ?: if (rustKilled == 0 && totalClosed == 0) lastPkg else null
         )
     }
 }
